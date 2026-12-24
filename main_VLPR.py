@@ -1,212 +1,268 @@
 # -*- coding: utf-8 -*-
-__author__ = '樱花落舞'
-import threading
-import time
-import tkinter as tk
+__author__ = "樱花落舞"
+
+import sys
+from pathlib import Path
+from time import monotonic
+
 import cv2
-import config
-import debug
-import img_function as predict
-import img_math
-from threading import Thread
-from tkinter import ttk
-from tkinter.filedialog import *
-from PIL import Image, ImageTk
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow,
+    QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+)
+
+from img_function import CardPredictor, ROOT
+from img_math import img_read
 
 
-class ThreadWithReturnValue(Thread):
-    def __init__(self, group=None, target=None, name=None, args=(), kwargs=None, *, daemon=None):
-        Thread.__init__(self, group, target, name, args, kwargs, daemon=daemon)
-        self._return1 = None
-        self._return2 = None
-        self._return3 = None
+class RecognitionThread(QThread):
+    preview = pyqtSignal(object)
+    result = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, path=None):
+        super().__init__()
+        self.path = path
 
     def run(self):
-        if self._target is not None:
-            self._return1, self._return2, self._return3 = self._target(*self._args, **self._kwargs)
+        try:
+            predictor = CardPredictor()
+            if self.path:
+                frame = img_read(self.path)
+                self.preview.emit(frame)
+                self.result.emit(predictor.predict(frame))
+            else:
+                self.capture(predictor)
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
-    def join(self):
-        Thread.join(self)
-        return self._return1, self._return2, self._return3
+    def capture(self, predictor):
+        camera = cv2.VideoCapture(0)
+        try:
+            if not camera.isOpened():
+                raise RuntimeError("无法打开摄像头，请检查设备及访问权限")
+            next_scan = 0
+            while not self.isInterruptionRequested():
+                ok, frame = camera.read()
+                if not ok:
+                    raise RuntimeError("摄像头画面读取失败")
+                self.preview.emit(frame)
+                if monotonic() >= next_scan:
+                    self.result.emit(predictor.predict(frame))
+                    next_scan = monotonic() + 1
+                self.msleep(30)
+        finally:
+            camera.release()
 
 
-class Surface(ttk.Frame):
-    pic_path = ""
-    viewhigh = 600
-    viewwide = 600
-    update_time = 0
-    thread = None
-    thread_run = False
-    camera = None
-    color_transform = {"green": ("绿牌", "#55FF55"), "yello": ("黄牌", "#FFFF00"), "blue": ("蓝牌", "#6666FF")}
+class Preview(QLabel):
+    def __init__(self):
+        super().__init__()
+        self.source = None
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
 
-    def __init__(self, win):
-        ttk.Frame.__init__(self, win)
-        frame_left = ttk.Frame(self)
-        frame_right1 = ttk.Frame(self)
-        frame_right2 = ttk.Frame(self)
-        win.title("车牌识别")
-        win.state("zoomed")
-        self.pack(fill=tk.BOTH, expand=tk.YES, padx="10", pady="10")
-        frame_left.pack(side=LEFT, expand=1, fill=BOTH)
-        frame_right1.pack(side=TOP, expand=1, fill=tk.Y)
-        frame_right2.pack(side=RIGHT, expand=0)
-        ttk.Label(frame_left, text='原图：').pack(anchor="nw")
-        ttk.Label(frame_right1, text='形状定位车牌位置：').grid(column=0, row=0, sticky=tk.W)
-
-        from_pic_ctl = ttk.Button(frame_right2, text="来自图片", width=20, command=self.from_pic)
-        from_vedio_ctl = ttk.Button(frame_right2, text="来自摄像头", width=20, command=self.from_vedio)
-        from_img_pre = ttk.Button(frame_right2, text="查看形状预处理图像", width=20, command=self.show_img_pre)
-        self.image_ctl = ttk.Label(frame_left)
-        self.image_ctl.pack(anchor="nw")
-
-        self.roi_ctl = ttk.Label(frame_right1)
-        self.roi_ctl.grid(column=0, row=1, sticky=tk.W)
-        ttk.Label(frame_right1, text='形状定位识别结果：').grid(column=0, row=2, sticky=tk.W)
-        self.r_ctl = ttk.Label(frame_right1, text="", font=('Times', '20'))
-        self.r_ctl.grid(column=0, row=3, sticky=tk.W)
-        self.color_ctl = ttk.Label(frame_right1, text="", width="20")
-        self.color_ctl.grid(column=0, row=4, sticky=tk.W)
-        from_vedio_ctl.pack(anchor="se", pady="5")
-        from_pic_ctl.pack(anchor="se", pady="5")
-        from_img_pre.pack(anchor="se", pady="5")
-
-        ttk.Label(frame_right1, text='颜色定位车牌位置：').grid(column=0, row=5, sticky=tk.W)
-        self.roi_ct2 = ttk.Label(frame_right1)
-        self.roi_ct2.grid(column=0, row=6, sticky=tk.W)
-        ttk.Label(frame_right1, text='颜色定位识别结果：').grid(column=0, row=7, sticky=tk.W)
-        self.r_ct2 = ttk.Label(frame_right1, text="")
-        self.r_ct2.grid(column=0, row=8, sticky=tk.W)
-        self.color_ct2 = ttk.Label(frame_right1, text="")
-        self.color_ct2.grid(column=0, row=9, sticky=tk.W)
-
-        self.predictor = predict.CardPredictor()
-        self.predictor.train_svm()
-
-    def get_imgtk(self, img_bgr):
-        img = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-        im = Image.fromarray(img)
-        imgtk = ImageTk.PhotoImage(image=im)
-        wide = imgtk.width()
-        high = imgtk.height()
-        if wide > self.viewwide or high > self.viewhigh:
-            wide_factor = self.viewwide / wide
-            high_factor = self.viewhigh / high
-            factor = min(wide_factor, high_factor)
-            wide = int(wide * factor)
-            if wide <= 0: wide = 1
-            high = int(high * factor)
-            if high <= 0: high = 1
-            im = im.resize((wide, high), Image.ANTIALIAS)
-            imgtk = ImageTk.PhotoImage(image=im)
-        return imgtk
-
-    def show_roi1(self, r, roi, color):
-        if r:
-            roi = cv2.cvtColor(roi, cv2.COLOR_BGR2RGB)
-            roi = Image.fromarray(roi)
-            self.imgtk_roi = ImageTk.PhotoImage(image=roi)
-            self.roi_ctl.configure(image=self.imgtk_roi, state='enable')
-            self.r_ctl.configure(text=str(r))
-            self.update_time = time.time()
-            try:
-                c = self.color_transform[color]
-                self.color_ctl.configure(text=c[0], background=c[1], state='enable')
-            except:
-                self.color_ctl.configure(state='disabled')
-        elif self.update_time + 8 < time.time():
-            self.roi_ctl.configure(state='disabled')
-            self.r_ctl.configure(text="")
-            self.color_ctl.configure(state='disabled')
-
-    def show_roi2(self, r, roi, color):
-        if r:
-            roi = cv2.cvtColor(roi, cv2.COLOR_BGR2RGB)
-            roi = Image.fromarray(roi)
-            self.imgtk_roi = ImageTk.PhotoImage(image=roi)
-            self.roi_ct2.configure(image=self.imgtk_roi, state='enable')
-            self.r_ct2.configure(text=str(r))
-            self.update_time = time.time()
-            try:
-                c = self.color_transform[color]
-                self.color_ct2.configure(text=c[0], background=c[1], state='enable')
-            except:
-                self.color_ct2.configure(state='disabled')
-        elif self.update_time + 8 < time.time():
-
-            self.roi_ct2.configure(state='disabled')
-            self.r_ct2.configure(text="")
-            self.color_ct2.configure(state='disabled')
-
-    def show_img_pre(self):
-
-        filename = config.get_name()
-        if filename.any():
-            debug.img_show(filename)
-
-    #摄像头功能未实现
-    def from_vedio(self):
-        if self.thread_run:
+    def display(self, frame):
+        if frame is None:
+            self.source = None
+            self.clear()
             return
-        if self.camera is None:
-            self.camera = cv2.VideoCapture(0)
-            if not self.camera.isOpened():
-                mBox.showwarning('警告', '摄像头打开失败！')
-                self.camera = None
-                return
-        self.thread = threading.Thread(target=self.vedio_thread, args=(self,))
-        self.thread.setDaemon(True)
-        self.thread.start()
-        self.thread_run = True
+        fmt = QImage.Format.Format_Grayscale8 if frame.ndim == 2 else QImage.Format.Format_BGR888
+        height, width = frame.shape[:2]
+        image = QImage(frame.tobytes(), width, height, width * (1 if frame.ndim == 2 else 3), fmt)
+        self.source = QPixmap.fromImage(image)
+        self.fit()
 
-    def from_pic(self):
-        self.thread_run = False
-        self.pic_path = askopenfilename(title="选择识别图片", filetypes=[("jpg图片", "*.jpg"), ("png图片", "*.png")])
-        if self.pic_path:
-            img_bgr = img_math.img_read(self.pic_path)
-            first_img, oldimg = self.predictor.img_first_pre(img_bgr)
-            self.imgtk = self.get_imgtk(img_bgr)
-            self.image_ctl.configure(image=self.imgtk)
-            th1 = ThreadWithReturnValue(target=self.predictor.img_color_contours, args=(first_img, oldimg))
-            th2 = ThreadWithReturnValue(target=self.predictor.img_only_color, args=(oldimg, oldimg, first_img))
-            th1.start()
-            th2.start()
-            r_c, roi_c, color_c = th1.join()
-            r_color, roi_color, color_color = th2.join()
-            print(r_c, r_color)
+    def fit(self):
+        if self.source:
+            self.setPixmap(self.source.scaled(
+                self.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            ))
 
-            self.show_roi2(r_color, roi_color, color_color)
-
-            self.show_roi1(r_c, roi_c, color_c)
-
-    @staticmethod
-    def vedio_thread(self):
-        self.thread_run = True
-        predict_time = time.time()
-        while self.thread_run:
-            _, img_bgr = self.camera.read()
-            self.imgtk = self.get_imgtk(img_bgr)
-            self.image_ctl.configure(image=self.imgtk)
-            if time.time() - predict_time > 2:
-                r, roi, color = self.predictor(img_bgr)
-                self.show_roi(r, roi, color)
-                predict_time = time.time()
-        print("run end")
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit()
 
 
-def close_window():
-    print("destroy")
-    if surface.thread_run:
-        surface.thread_run = False
-        surface.thread.join(2.0)
-    win.destroy()
+class PlateCard(QFrame):
+    COLORS = {"blue": ("蓝牌", "#2563eb"), "yellow": ("黄牌", "#a55b00"),
+              "green": ("绿牌", "#00865f")}
+
+    def __init__(self, title):
+        super().__init__()
+        self.setObjectName("card")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        header = QHBoxLayout()
+        header.addWidget(QLabel(title))
+        self.color = QLabel()
+        header.addWidget(self.color, 0, Qt.AlignmentFlag.AlignRight)
+        layout.addLayout(header)
+        self.preview = Preview()
+        self.preview.setStyleSheet("background: #f2f5fa; border-radius: 8px")
+        layout.addWidget(self.preview, 1)
+        self.number = QLabel()
+        layout.addWidget(self.number)
+        self.reset()
+
+    def reset(self):
+        self.display("", None, None)
+        self.number.setText("等待识别")
+
+    def display(self, text, plate, color):
+        self.preview.display(plate)
+        name, ink = self.COLORS.get(color, ("", "#64748b"))
+        self.color.setText(name)
+        self.color.setStyleSheet(f"color: {ink}; font-weight: bold")
+        self.number.setText(text or "未识别到车牌")
+        self.number.setStyleSheet("font-size: 27px; font-weight: bold" if text else "color: #64748b")
 
 
-if __name__ == '__main__':
-    win = tk.Tk()
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.worker = None
+        self.closing = False
+        self.frame = self.edges = None
+        self.setWindowTitle("VLPR · 车牌识别")
+        self.resize(1060, 680)
+        self.setMinimumSize(760, 480)
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(24, 22, 24, 16)
+        layout.setSpacing(16)
+        toolbar = QHBoxLayout()
+        title = QLabel("车牌识别")
+        title.setStyleSheet("font-size: 24px; font-weight: bold")
+        toolbar.addWidget(title)
+        toolbar.addStretch()
+        self.toggle = QPushButton("查看预处理")
+        self.toggle.setCheckable(True)
+        self.toggle.setEnabled(False)
+        self.toggle.toggled.connect(self.refresh)
+        self.camera = QPushButton("开启摄像头")
+        self.camera.clicked.connect(self.toggle_camera)
+        self.open_file = QPushButton("打开图片")
+        self.open_file.setObjectName("primary")
+        self.open_file.setShortcut("Ctrl+O")
+        self.open_file.clicked.connect(self.choose_file)
+        for button in (self.toggle, self.camera, self.open_file):
+            toolbar.addWidget(button)
+        layout.addLayout(toolbar)
+        body = QHBoxLayout()
+        body.setSpacing(16)
+        self.preview = Preview()
+        self.preview.setStyleSheet("background: #142237; color: #c1cee1; border-radius: 12px")
+        self.preview.setText("打开图片或开启摄像头，开始识别")
+        body.addWidget(self.preview, 2)
+        cards = QVBoxLayout()
+        self.shape = PlateCard("形状定位")
+        self.color = PlateCard("颜色定位")
+        cards.addWidget(self.shape)
+        cards.addWidget(self.color)
+        body.addLayout(cards, 1)
+        layout.addLayout(body, 1)
+        self.status = QLabel("就绪    ·    Ctrl+O 打开图片")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setStyleSheet("color: #53657e")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.setStyleSheet("""
+            QMainWindow { background: #eef2f8 }
+            QWidget { font: 15px "Microsoft YaHei UI"; color: #16243a }
+            QFrame#card { background: white; border-radius: 12px }
+            QPushButton { background: white; padding: 10px 18px; border-radius: 7px }
+            QPushButton:hover { background: #dbe7fa }
+            QPushButton#primary, QPushButton:checked { background: #215dd4; color: white }
+            QPushButton#primary:hover { background: #1548ac }
+            QPushButton:disabled, QPushButton#primary:disabled { background: #e1e7f0; color: #758398 }
+        """)
 
-    surface = Surface(win)
-    # close,退出输出destroy
-    win.protocol('WM_DELETE_WINDOW', close_window)
-    # 进入消息循环
-    win.mainloop()
+    def choose_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择车辆图片", str(ROOT / "test"), "图片 (*.jpg *.jpeg *.png *.bmp *.webp)"
+        )
+        if path:
+            self.start(path)
+
+    def toggle_camera(self):
+        if self.worker:
+            self.camera.setEnabled(False)
+            self.camera.setText("正在停止…")
+            self.worker.requestInterruption()
+        else:
+            self.start()
+
+    def start(self, path=None):
+        self.frame = self.edges = None
+        self.toggle.setChecked(False)
+        self.toggle.setEnabled(False)
+        self.preview.display(None)
+        self.shape.reset()
+        self.color.reset()
+        self.open_file.setEnabled(False)
+        self.camera.setEnabled(path is None)
+        self.camera.setText("停止摄像头" if path is None else "开启摄像头")
+        self.status.setText("正在打开摄像头…" if path is None else "正在识别…")
+        self.worker = RecognitionThread(path)
+        self.worker.preview.connect(self.show_frame)
+        self.worker.result.connect(self.show_result)
+        self.worker.failed.connect(self.show_error)
+        self.worker.finished.connect(self.finish)
+        self.worker.start()
+
+    def show_frame(self, frame):
+        self.frame = frame
+        if not self.toggle.isChecked():
+            self.preview.display(frame)
+
+    def refresh(self):
+        processed = self.toggle.isChecked()
+        self.toggle.setText("查看原图" if processed else "查看预处理")
+        self.preview.display(self.edges if processed else self.frame)
+
+    def show_result(self, result):
+        self.edges, shape, color = result
+        self.shape.display(*shape)
+        self.color.display(*color)
+        self.toggle.setEnabled(True)
+        if self.toggle.isChecked():
+            self.refresh()
+        path = self.worker.path
+        self.status.setText(f"识别完成    ·    {Path(path).name}" if path else "摄像头识别中")
+
+    def show_error(self, error):
+        self.status.setText(f"识别失败    ·    {error}")
+        if self.frame is None:
+            self.preview.setText("请重新选择图片或检查摄像头")
+
+    def finish(self):
+        if self.worker.isInterruptionRequested():
+            self.status.setText("已停止")
+        self.worker.deleteLater()
+        self.worker = None
+        self.open_file.setEnabled(True)
+        self.camera.setEnabled(True)
+        self.camera.setText("开启摄像头")
+        if self.closing:
+            self.close()
+
+    def closeEvent(self, event):
+        if self.worker:
+            self.closing = True
+            self.worker.requestInterruption()
+            self.setEnabled(False)
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
