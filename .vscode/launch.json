@@ -1,0 +1,14 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "车牌识别",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/main_VLPR.py",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": true
+        }
+    ]
+}

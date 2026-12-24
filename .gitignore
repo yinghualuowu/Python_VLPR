@@ -26,3 +26,7 @@ share/python-wheels/
 *.egg
 MANIFEST
 .venv/
+
+# Share the launcher, keep local editor and interpreter settings private.
+.vscode/*
+!.vscode/launch.json
